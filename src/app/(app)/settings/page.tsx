@@ -15,8 +15,11 @@ export default function SettingsPage() {
   const users = useNyeeStore((s) => s.auth.users);
   const currentUser = useNyeeStore((s) => s.auth.currentUser);
   const switchRole = useNyeeStore((s) => s.auth.switchRole);
+  const updateShop = useNyeeStore((s) => s.auth.updateShop);
   const voiceLanguage = useNyeeStore((s) => s.voiceLanguage);
   const setVoiceLanguage = useNyeeStore((s) => s.setVoiceLanguage);
+  const voiceAutoExecute = useNyeeStore((s) => s.voiceAutoExecute);
+  const setVoiceAutoExecute = useNyeeStore((s) => s.setVoiceAutoExecute);
 
   const [shopName, setShopName] = useState(shop.name);
   const [address, setAddress] = useState(shop.address);
@@ -26,6 +29,13 @@ export default function SettingsPage() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    updateShop({
+      name: shopName.trim() || shop.name,
+      address: address.trim() || shop.address,
+      gstin: gstin.trim() || shop.gstin,
+      upi_id: upiId.trim() || shop.upi_id,
+      phone: phone.trim() || shop.phone,
+    });
     toast.success("Shop settings saved!");
   };
 
@@ -125,33 +135,51 @@ export default function SettingsPage() {
         </div>
       </GlassCard>
 
-      <GlassCard className="p-5">
-        <div className="flex items-center gap-2 mb-3">
+      <GlassCard className="p-5 space-y-4">
+        <div className="flex items-center gap-2">
           <Mic className="w-4 h-4 text-[#5856D6]" />
           <h3 className="text-sm font-semibold text-[#1D1D1F]">NYEE Voice Assistant</h3>
         </div>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-sm font-medium text-[#1D1D1F]">Preferred Recognition Language</p>
             <p className="text-xs text-[#6E6E73]">
-              Supports Indian English (en-IN) and Telugu (te-IN) with confirmation gates
+              Supports Indian English (en-IN) and Telugu (te-IN)
             </p>
           </div>
           <div className="flex gap-2">
             {(["en-IN", "te-IN"] as const).map((lang) => (
               <SpringPressable key={lang} onClick={() => setVoiceLanguage(lang)}>
                 <div
-                  className={`px-3 py-1.5 rounded-xl text-xs font-medium ${
-                    voiceLanguage === lang
+                  className={`px-3 py-1.5 rounded-xl text-xs font-medium ${voiceLanguage === lang
                       ? "bg-[#0071E3] text-white"
                       : "bg-[#F5F5F7] text-[#6E6E73]"
-                  }`}
+                    }`}
                 >
                   {lang === "en-IN" ? "English (IN)" : "తెలుగు (te-IN)"}
                 </div>
               </SpringPressable>
             ))}
           </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-black/[0.06]">
+          <div>
+            <p className="text-sm font-medium text-[#1D1D1F]">Automatic Command Execution</p>
+            <p className="text-xs text-[#6E6E73]">
+              Execute clear, validated commands immediately with an Undo option (turn off for manual confirmation cards)
+            </p>
+          </div>
+          <SpringPressable onClick={() => setVoiceAutoExecute(!voiceAutoExecute)}>
+            <div
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium ${voiceAutoExecute
+                  ? "bg-[#34C759]/15 text-[#248A3D]"
+                  : "bg-[#F5F5F7] text-[#6E6E73]"
+                }`}
+            >
+              {voiceAutoExecute ? "Auto-Execute ON" : "Manual Confirm"}
+            </div>
+          </SpringPressable>
         </div>
       </GlassCard>
     </div>

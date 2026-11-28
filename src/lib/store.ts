@@ -2,6 +2,16 @@
 
 import { create } from "zustand";
 import { v4 as uuidv4 } from "uuid";
+import {
+  dbAdjustStockAtomic,
+  dbCreateSaleAtomic,
+  dbInsertCustomer,
+  dbInsertExpense,
+  dbInsertProductWithVariants,
+  dbRecordUdharPaymentAtomic,
+  dbUpdateShop,
+  type HydratedSupabaseData,
+} from "@/lib/supabase/sync";
 import type {
   AutomationRule,
   Customer,
@@ -1795,6 +1805,7 @@ export interface NyeeStoreState {
     login: (emailOrPhone: string, pin?: string) => boolean;
     logout: () => void;
     switchRole: (role: UserRole) => void;
+    updateShop: (updates: Partial<Shop>) => void;
   };
 
   // Products Slice
@@ -1811,7 +1822,7 @@ export interface NyeeStoreState {
   sales: {
     todaySales: Sale[];
     history: Sale[];
-    createSale: (input: CreateSaleInput) => Sale;
+    createSale: (input: CreateSaleInput, skipDbSync?: boolean) => Sale;
     getSalesHistory: (filter?: {
       paymentMethod?: Sale["paymentMethod"];
       search?: string;
@@ -1832,7 +1843,8 @@ export interface NyeeStoreState {
       customerId: string,
       amount: number,
       paymentMode: "Cash" | "UPI" | "Card",
-      note?: string
+      note?: string,
+      skipDbSync?: boolean
     ) => void;
     getUdharBalance: (customerId: string) => number;
   };
@@ -1844,7 +1856,8 @@ export interface NyeeStoreState {
     updateStock: (
       productId: string,
       variantId: string,
-      deltaQty: number
+      deltaQty: number,
+      skipDbSync?: boolean
     ) => void;
   };
 
@@ -1852,7 +1865,8 @@ export interface NyeeStoreState {
   expenses: {
     list: Expense[];
     addExpense: (
-      expense: Omit<Expense, "id" | "shop_id" | "created_at">
+      expense: Omit<Expense, "id" | "shop_id" | "created_at">,
+      skipDbSync?: boolean
     ) => Expense;
     getDailyTotal: (date?: string) => number;
   };
@@ -1924,10 +1938,12 @@ export interface NyeeStoreState {
   voiceDrawerOpen: boolean;
   voiceStatus: VoiceStatus;
   voiceLanguage: VoiceLanguage;
+  voiceAutoExecute: boolean;
   voiceHistory: VoiceInteraction[];
   setVoiceDrawerOpen: (open: boolean) => void;
   setVoiceStatus: (status: VoiceStatus) => void;
   setVoiceLanguage: (lang: VoiceLanguage) => void;
+  setVoiceAutoExecute: (auto: boolean) => void;
   addVoiceInteraction: (item: Omit<VoiceInteraction, "timestamp"> & { timestamp?: string }) => void;
   updateLatestVoiceInteractionStatus: (
     id: string,
@@ -1935,10 +1951,22 @@ export interface NyeeStoreState {
     responseText?: string,
     dataCards?: VoiceDataCard[]
   ) => void;
+
+  // Data Source & Supabase Hydration
+  dataSource: "local-demo" | "supabase";
+  supabaseHydrated: boolean;
+  hydrateFromSupabase: (data: HydratedSupabaseData) => void;
 }
 
 export type VoiceLanguage = "en-IN" | "te-IN";
-export type VoiceStatus = "idle" | "listening" | "processing" | "speaking";
+export type VoiceStatus =
+  | "idle"
+  | "listening"
+  | "processing"
+  | "executing"
+  | "speaking"
+  | "completed"
+  | "error";
 
 export interface VoiceDataCard {
   id?: string;
@@ -2030,6 +2058,22 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         },
       }));
     },
+    updateShop: (updates) => {
+      const state = get();
+      set((prev) => ({
+        auth: {
+          ...prev.auth,
+          currentShop: {
+            ...prev.auth.currentShop,
+            ...updates,
+            updated_at: new Date().toISOString(),
+          },
+        },
+      }));
+      if (state.dataSource === "supabase") {
+        void dbUpdateShop(state.auth.currentShop.id, updates);
+      }
+    },
   },
 
   products: {
@@ -2061,6 +2105,9 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         };
       });
       get().dashboard.refreshDashboard();
+      if (get().dataSource === "supabase") {
+        void dbInsertProductWithVariants(get().auth.currentShop.id, input);
+      }
       return newProduct;
     },
     updateProduct: (id, updates) => {
@@ -2101,7 +2148,7 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
   sales: {
     todaySales: initialTodaySales,
     history: INITIAL_SALES,
-    createSale: (input) => {
+    createSale: (input, skipDbSync) => {
       const now = new Date().toISOString();
       const state = get();
       const cashier = state.auth.currentUser ?? INITIAL_USERS[0];
@@ -2240,6 +2287,27 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
       });
 
       get().dashboard.refreshDashboard();
+      if (!skipDbSync && get().dataSource === "supabase") {
+        void dbCreateSaleAtomic({
+          customerId: newSale.customer_id,
+          invoiceNumber: newSale.invoiceNumber,
+          paymentMode: newSale.paymentMethod,
+          items: newSale.items.map((item) => ({
+            variant_id: item.variant_id,
+            product_name: item.productName,
+            variant_info: item.variantLabel,
+            quantity: item.qty,
+            unit_price: item.unitPrice,
+            discount_percent: item.discountPercent,
+            gst_percent: item.gstPercent,
+            cgst_amount: item.cgst,
+            sgst_amount: item.sgst,
+            line_total: item.lineTotal,
+          })),
+          notes: newSale.notes,
+          idempotencyKey: newSale.id,
+        });
+      }
       return newSale;
     },
     getSalesHistory: (filter) => {
@@ -2284,9 +2352,12 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         },
       }));
       get().dashboard.refreshDashboard();
+      if (get().dataSource === "supabase") {
+        void dbInsertCustomer(get().auth.currentShop.id, input);
+      }
       return newCustomer;
     },
-    recordUdharPayment: (customerId, amount, paymentMode, note) => {
+    recordUdharPayment: (customerId, amount, paymentMode, note, skipDbSync) => {
       if (amount <= 0) return;
       const now = new Date().toISOString();
       const userId = get().auth.currentUser?.id ?? INITIAL_USERS[0].id;
@@ -2313,6 +2384,9 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         },
       }));
       get().dashboard.refreshDashboard();
+      if (!skipDbSync && get().dataSource === "supabase") {
+        void dbRecordUdharPaymentAtomic(customerId, amount, note);
+      }
     },
     getUdharBalance: (customerId) => {
       const cust = get().customers.list.find((c) => c.id === customerId);
@@ -2323,7 +2397,7 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
   inventory: {
     lowStockItems: initialAlerts.lowStockItems,
     deadSizeItems: initialAlerts.deadSizeItems,
-    updateStock: (productId, variantId, deltaQty) => {
+    updateStock: (productId, variantId, deltaQty, skipDbSync) => {
       const now = new Date().toISOString();
       set((state) => {
         const updatedList = state.products.list.map((product) => {
@@ -2348,12 +2422,15 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         };
       });
       get().dashboard.refreshDashboard();
+      if (!skipDbSync && get().dataSource === "supabase") {
+        void dbAdjustStockAtomic(variantId, deltaQty);
+      }
     },
   },
 
   expenses: {
     list: INITIAL_EXPENSES,
-    addExpense: (input) => {
+    addExpense: (input, skipDbSync) => {
       const now = new Date().toISOString();
       const newExpense: Expense = {
         ...input,
@@ -2368,6 +2445,16 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
         },
       }));
       get().dashboard.refreshDashboard();
+      if (!skipDbSync && get().dataSource === "supabase") {
+        void dbInsertExpense({
+          shopId: get().auth.currentShop.id,
+          category: input.category,
+          description: input.description,
+          amount: input.amount,
+          paymentMode: input.paymentMode,
+          userId: get().auth.currentUser?.id,
+        });
+      }
       return newExpense;
     },
     getDailyTotal: (date) => {
@@ -2569,10 +2656,12 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
   voiceDrawerOpen: false,
   voiceStatus: "idle",
   voiceLanguage: "en-IN",
+  voiceAutoExecute: true,
   voiceHistory: [],
   setVoiceDrawerOpen: (voiceDrawerOpen) => set({ voiceDrawerOpen }),
   setVoiceStatus: (voiceStatus) => set({ voiceStatus }),
   setVoiceLanguage: (voiceLanguage) => set({ voiceLanguage }),
+  setVoiceAutoExecute: (voiceAutoExecute) => set({ voiceAutoExecute }),
   addVoiceInteraction: (item) =>
     set((state) => ({
       voiceHistory: [
@@ -2593,4 +2682,57 @@ export const useNyeeStore = create<NyeeStoreState>((set, get) => ({
           : h
       ),
     })),
+
+  dataSource: "local-demo",
+  supabaseHydrated: false,
+  hydrateFromSupabase: (data) => {
+    const today = new Date().toISOString().split("T")[0];
+    const alerts = computeInventoryAlerts(data.products);
+    const todaySales = data.sales.filter((s) => s.created_at.startsWith(today));
+    const kpis = computeKPIs({
+      shopId: data.shop.id,
+      todaySales,
+      expenses: data.expenses,
+      customers: data.customers,
+      lowStockItems: alerts.lowStockItems,
+      deadSizeItems: alerts.deadSizeItems,
+      tailoringJobs: data.tailoringJobs,
+    });
+    set((state) => ({
+      dataSource: "supabase",
+      supabaseHydrated: true,
+      auth: {
+        ...state.auth,
+        currentUser: data.user,
+        currentShop: data.shop,
+        users: data.users,
+        isAuthenticated: true,
+      },
+      products: { ...state.products, list: data.products },
+      sales: { ...state.sales, todaySales, history: data.sales },
+      customers: {
+        ...state.customers,
+        list: data.customers,
+        udharTransactions: data.udharTransactions,
+      },
+      inventory: {
+        ...state.inventory,
+        lowStockItems: alerts.lowStockItems,
+        deadSizeItems: alerts.deadSizeItems,
+      },
+      expenses: { ...state.expenses, list: data.expenses },
+      suppliers: {
+        ...state.suppliers,
+        list: data.suppliers,
+        purchases: data.purchases,
+      },
+      tailoring: { ...state.tailoring, jobs: data.tailoringJobs },
+      automation: {
+        ...state.automation,
+        rules: data.automationRules,
+        voiceLogs: data.voiceLogs,
+      },
+      dashboard: { ...state.dashboard, kpis },
+    }));
+  },
 }));

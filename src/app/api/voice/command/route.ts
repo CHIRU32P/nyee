@@ -1,26 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import { parseVoiceIntent, type ParsedVoiceIntent } from "@/lib/voice/intents";
-import {
-  cancelVoiceAction,
-  confirmVoiceAction,
-  executeVoiceIntent,
-  type ConfirmationCardData,
-} from "@/lib/voice/executor";
+import { parseVoiceIntent, type ParsedVoiceIntent, type VoiceIntentType } from "@/lib/voice/intents";
 import type { VoiceLanguage } from "@/lib/store";
 
-/**
- * Pluggable Speech & NLU Adapter Interfaces
- * Ready for Sarvam AI (Saaras STT + Bulbul TTS) and OpenAI / Gemini NLU.
- */
 interface SpeechProviderAdapter {
   name: string;
   transcribeAudio?: (audioBase64: string, language: VoiceLanguage) => Promise<string>;
-  synthesizeSpeech?: (text: string, language: VoiceLanguage) => Promise<{ audioBase64: string; mimeType: string } | null>;
+  synthesizeSpeech?: (
+    text: string,
+    language: VoiceLanguage
+  ) => Promise<{ audioBase64: string; mimeType: string } | null>;
 }
 
 interface NLUIntentAdapter {
   name: string;
-  parseIntent: (transcript: string) => Promise<ParsedVoiceIntent>;
+  parseIntent: (
+    transcript: string,
+    language?: VoiceLanguage,
+    shopContext?: { productNames?: string[]; customerNames?: string[] }
+  ) => Promise<ParsedVoiceIntent>;
 }
 
 class SarvamAIAdapter implements SpeechProviderAdapter {
@@ -39,7 +36,6 @@ class SarvamAIAdapter implements SpeechProviderAdapter {
     if (!this.apiKey) {
       throw new Error("SARVAM_API_KEY is not configured; using browser Web Speech API.");
     }
-    // Saaras v2 STT endpoint contract
     const response = await fetch("https://api.sarvam.ai/speech-to-text", {
       method: "POST",
       headers: {
@@ -64,7 +60,6 @@ class SarvamAIAdapter implements SpeechProviderAdapter {
     language: VoiceLanguage
   ): Promise<{ audioBase64: string; mimeType: string } | null> {
     if (!this.apiKey) return null;
-    // Bulbul v2 TTS endpoint contract
     const response = await fetch("https://api.sarvam.ai/text-to-speech", {
       method: "POST",
       headers: {
@@ -85,65 +80,128 @@ class SarvamAIAdapter implements SpeechProviderAdapter {
   }
 }
 
-class OpenAIGeminiAdapter implements NLUIntentAdapter {
-  name = "openai-gemini-hybrid";
+class GeminiNLUAdapter implements NLUIntentAdapter {
+  name = "gemini-2.5-flash";
+  private apiKey: string | undefined;
 
-  async parseIntent(transcript: string): Promise<ParsedVoiceIntent> {
-    // Deterministic rule-based + Tenglish NLP runs locally with 0ms latency;
-    // when OPENAI_API_KEY or GEMINI_API_KEY is supplied, unknown/ambiguous intents
-    // can be routed to an LLM classifier here.
-    return parseVoiceIntent(transcript);
+  constructor(apiKey = process.env.GEMINI_API_KEY) {
+    this.apiKey = apiKey;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.apiKey);
+  }
+
+  async parseIntent(
+    transcript: string,
+    language: VoiceLanguage = "en-IN",
+    shopContext?: { productNames?: string[]; customerNames?: string[] }
+  ): Promise<ParsedVoiceIntent> {
+    const localParsed = parseVoiceIntent(transcript);
+    if (!this.apiKey) {
+      return localParsed;
+    }
+
+    try {
+      const systemPrompt = `You are NYEE, an AI retail shop operating system assistant.
+Parse the user's command (English, Telugu, or Tenglish) into JSON ONLY with keys:
+{
+  "intent": one of ["get_stock","add_stock","get_daily_sales","get_best_sellers","get_low_stock","create_bill","get_pending_udhar","record_expense","get_tailoring_status","record_udhar_payment","create_purchase_order","get_tomorrow_plan","unknown"],
+  "label": short title,
+  "confidence": number 0..1,
+  "params": {
+    "productQuery": string or null,
+    "color": string or null,
+    "size": string or null,
+    "quantity": number or null,
+    "amount": number or null,
+    "customerName": string or null,
+    "category": string or null,
+    "description": string or null
+  },
+  "displayText": concise summary
+}
+Known products: ${(shopContext?.productNames ?? []).slice(0, 20).join(", ")}.
+Known customers: ${(shopContext?.customerNames ?? []).slice(0, 15).join(", ")}.
+Language hint: ${language}. Never invent quantities, prices, or product names not in the transcript.`;
+
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${this.apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: `${systemPrompt}\n\nUser command: "${transcript}"` }],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: "application/json",
+            },
+          }),
+        }
+      );
+
+      if (!res.ok) return localParsed;
+      const payload = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawJson = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawJson) return localParsed;
+
+      const parsedJson = JSON.parse(rawJson) as {
+        intent?: VoiceIntentType;
+        label?: string;
+        confidence?: number;
+        params?: Record<string, unknown>;
+        displayText?: string;
+      };
+
+      if (!parsedJson.intent) return localParsed;
+
+      const writeIntents: VoiceIntentType[] = [
+        "add_stock",
+        "create_bill",
+        "record_expense",
+        "record_udhar_payment",
+        "create_purchase_order",
+      ];
+
+      return {
+        intent: parsedJson.intent,
+        label: parsedJson.label ?? localParsed.label,
+        confidence: parsedJson.confidence ?? 0.9,
+        params: {
+          ...(parsedJson.params ?? {}),
+        },
+        requiresConfirmation: writeIntents.includes(parsedJson.intent),
+        displayText: parsedJson.displayText ?? localParsed.displayText,
+        rawText: transcript,
+      };
+    } catch {
+      return localParsed;
+    }
   }
 }
 
 interface VoiceCommandRequestBody {
   transcript?: string;
   language?: VoiceLanguage;
-  parseOnly?: boolean;
-  action?: "execute" | "confirm" | "cancel";
-  confirmationData?: ConfirmationCardData;
+  shopContext?: {
+    productNames?: string[];
+    customerNames?: string[];
+  };
 }
 
-export async function POST(req: NextRequest) {
+export async function POST(request: NextRequest) {
   try {
-    const body = (await req.json()) as VoiceCommandRequestBody;
+    const body = (await request.json()) as VoiceCommandRequestBody;
     const language: VoiceLanguage =
       body.language === "te-IN" ? "te-IN" : "en-IN";
     const transcript = (body.transcript ?? "").trim();
-
-    if (body.action === "confirm" && body.confirmationData) {
-      const result = confirmVoiceAction(
-        body.confirmationData,
-        transcript || body.confirmationData.summary,
-        language,
-        "api"
-      );
-      return NextResponse.json({
-        intent: result.intent,
-        response: result.responseText,
-        speechText: result.speechText,
-        requiresConfirmation: false,
-        confirmationData: null,
-        dataCards: result.dataCards,
-      });
-    }
-
-    if (body.action === "cancel" && body.confirmationData) {
-      const result = cancelVoiceAction(
-        body.confirmationData,
-        transcript || body.confirmationData.summary,
-        language,
-        "api"
-      );
-      return NextResponse.json({
-        intent: result.intent,
-        response: result.responseText,
-        speechText: result.speechText,
-        requiresConfirmation: false,
-        confirmationData: null,
-        dataCards: [],
-      });
-    }
 
     if (!transcript) {
       return NextResponse.json(
@@ -152,34 +210,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const nluAdapter = new OpenAIGeminiAdapter();
+    const nluAdapter = new GeminiNLUAdapter();
     const sarvamAdapter = new SarvamAIAdapter();
-    const parsed = await nluAdapter.parseIntent(transcript);
+    const parsed = await nluAdapter.parseIntent(
+      transcript,
+      language,
+      body.shopContext
+    );
 
-    if (body.parseOnly) {
-      return NextResponse.json({
-        intent: parsed.intent,
-        parsed,
-        requiresConfirmation: parsed.requiresConfirmation,
-        providers: {
-          nlu: nluAdapter.name,
-          speech: sarvamAdapter.isConfigured() ? sarvamAdapter.name : "web-speech-api",
-        },
-      });
-    }
-
-    const result = executeVoiceIntent(parsed, language, "api");
-
+    // Execution runs against the authenticated client/Supabase state rather than
+    // an isolated server-side Zustand singleton.
     return NextResponse.json({
-      intent: result.intent,
+      intent: parsed.intent,
       parsed,
-      response: result.responseText,
-      speechText: result.speechText,
-      dataCards: result.dataCards,
-      requiresConfirmation: result.requiresConfirmation,
-      confirmationData: result.confirmationData ?? null,
+      requiresConfirmation: parsed.requiresConfirmation,
       providers: {
-        nlu: nluAdapter.name,
+        nlu: nluAdapter.isConfigured() ? nluAdapter.name : "local-deterministic-nlp",
         speech: sarvamAdapter.isConfigured() ? sarvamAdapter.name : "web-speech-api",
       },
     });

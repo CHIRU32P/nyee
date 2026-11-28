@@ -180,7 +180,7 @@ export default function BillingPage() {
   ];
 
   return (
-    <div className="flex flex-col lg:flex-row gap-6 h-[calc(100vh-7rem)]">
+    <div className="flex flex-col lg:flex-row gap-5 lg:h-[calc(100vh-7rem)]">
       {/* Left: Product Search */}
       <div className="flex-1 flex flex-col min-w-0">
         <div className="relative mb-4">

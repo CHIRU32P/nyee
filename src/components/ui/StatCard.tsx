@@ -8,6 +8,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { SpringPressable } from "./SpringPressable";
+import { AnimatedNumber } from "./AnimatedNumber";
 import { cn, formatCurrency } from "@/lib/utils";
 
 export interface StatCardProps {
@@ -97,7 +98,18 @@ export function StatCard({
 
       <div className="flex flex-col gap-1.5">
         <div className="text-2xl sm:text-[26px] font-semibold text-[#1D1D1F] tracking-[-0.025em] tabular-nums leading-tight">
-          {formattedValue}
+          {typeof value === "number" ? (
+            <AnimatedNumber
+              value={value}
+              formatter={(v) =>
+                isCurrency
+                  ? formatCurrency(v, { decimals: currencyDecimals })
+                  : Math.round(v).toLocaleString("en-IN")
+              }
+            />
+          ) : (
+            formattedValue
+          )}
         </div>
 
         {(hasTrend || subtitle) && (

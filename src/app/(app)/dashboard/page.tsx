@@ -12,13 +12,13 @@ import { Badge } from "@/components/ui/Badge";
 import {
   IndianRupee,
   TrendingUp,
-  Receipt,
   AlertTriangle,
   CreditCard,
   Plus,
   Package,
   Mic,
   Wallet,
+  Sparkles,
 } from "lucide-react";
 import {
   AreaChart,
@@ -32,19 +32,22 @@ import {
 
 const container = {
   hidden: { opacity: 0 },
-  show: { opacity: 1, transition: { staggerChildren: 0.06 } },
+  show: { opacity: 1, transition: { staggerChildren: 0.04 } },
 };
 const item = {
-  hidden: { opacity: 0, y: 16 },
-  show: { opacity: 1, y: 0, transition: { type: "spring" as const, stiffness: 300, damping: 24 } },
+  hidden: { opacity: 0, y: 10 },
+  show: {
+    opacity: 1,
+    y: 0,
+    transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] as const },
+  },
 };
 
 export default function DashboardPage() {
-  const products = useNyeeStore((s) => s.products.list);
   const sales = useNyeeStore((s) => s.sales.history);
   const todaySales = useNyeeStore((s) => s.sales.todaySales);
-  const customers = useNyeeStore((s) => s.customers.list);
   const lowStockItems = useNyeeStore((s) => s.inventory.lowStockItems);
+  const tailoringJobs = useNyeeStore((s) => s.tailoring.jobs);
   const kpis = useNyeeStore((s) => s.dashboard.kpis);
   const setVoiceDrawerOpen = useNyeeStore((s) => s.setVoiceDrawerOpen);
 
@@ -69,67 +72,112 @@ export default function DashboardPage() {
     });
   }, [sales]);
 
-  const topCategories = useMemo(() => {
-    const catMap = new Map<string, number>();
-    sales.forEach((s) =>
-      s.items.forEach((i) => {
-        const cat = products.find((p) => p.id === i.product_id)?.category || "Other";
-        catMap.set(cat, (catMap.get(cat) || 0) + i.lineTotal);
-      })
-    );
-    return Array.from(catMap.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5);
-  }, [sales, products]);
+  const pendingTailoringCount = useMemo(
+    () => tailoringJobs.filter((j) => j.status === "Pending").length,
+    [tailoringJobs]
+  );
 
-  const topUdharCustomers = useMemo(() => {
-    return [...customers]
-      .filter((c) => c.udharBalance > 0)
-      .sort((a, b) => b.udharBalance - a.udharBalance)
-      .slice(0, 4);
-  }, [customers]);
+  const briefingText = useMemo(() => {
+    const parts: string[] = [
+      `Today's revenue is ${formatCurrency(kpis.todaySalesTotal, { decimals: 0 })} across ${kpis.todayBillsCount} bill(s) with an estimated net profit of ${formatCurrency(estimatedProfit, { decimals: 0 })}.`,
+    ];
+    if (lowStockItems.length > 0) {
+      const topLow = lowStockItems[0];
+      parts.push(
+        `${lowStockItems.length} item(s) need restocking (starting with ${topLow.product.name} · ${topLow.variant.size}).`
+      );
+    }
+    if (kpis.pendingUdharTotal > 0) {
+      parts.push(
+        `${formatCurrency(kpis.pendingUdharTotal, { decimals: 0 })} is pending in customer Udhar.`
+      );
+    }
+    if (pendingTailoringCount > 0) {
+      parts.push(`${pendingTailoringCount} alteration job(s) are pending.`);
+    }
+    return parts.join(" ");
+  }, [
+    kpis.todaySalesTotal,
+    kpis.todayBillsCount,
+    kpis.pendingUdharTotal,
+    estimatedProfit,
+    lowStockItems,
+    pendingTailoringCount,
+  ]);
 
   return (
-    <motion.div variants={container} initial="hidden" animate="show" className="space-y-6">
-      <motion.div variants={item} className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+    <motion.div variants={container} initial="hidden" animate="show" className="space-y-5">
+      {/* AI Daily Briefing */}
+      <motion.div variants={item}>
+        <GlassCard className="p-4 sm:p-5 border-[#0071E3]/15">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-2xl bg-[#0071E3]/10 text-[#0071E3] flex items-center justify-center shrink-0 mt-0.5">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#0071E3]">
+                    NYEE Daily Briefing
+                  </h3>
+                  <Badge variant="primary" size="sm">Live</Badge>
+                </div>
+                <p className="text-sm text-[#1D1D1F] mt-1 leading-relaxed">
+                  {briefingText}
+                </p>
+              </div>
+            </div>
+            <SpringPressable onClick={() => setVoiceDrawerOpen(true)} className="shrink-0">
+              <div className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#0071E3] text-white text-xs font-medium shadow-sm">
+                <Mic className="w-3.5 h-3.5" />
+                Ask NYEE
+              </div>
+            </SpringPressable>
+          </div>
+        </GlassCard>
+      </motion.div>
+
+      {/* Core KPI Grid */}
+      <motion.div variants={item} className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <StatCard
           label="Today's Sales"
-          value={formatCurrency(kpis.todaySalesTotal, { decimals: 0 })}
+          value={kpis.todaySalesTotal}
+          isCurrency
           icon={<IndianRupee className="w-5 h-5" />}
           accent="blue"
           trend={kpis.salesGrowthPercent}
-          trendLabel="vs yesterday"
+          trendLabel={`${kpis.todayBillsCount} bills`}
         />
         <StatCard
           label="Est. Profit"
-          value={formatCurrency(estimatedProfit, { decimals: 0 })}
+          value={estimatedProfit}
+          isCurrency
           icon={<TrendingUp className="w-5 h-5" />}
           accent="success"
-        />
-        <StatCard
-          label="Bills Today"
-          value={String(kpis.todayBillsCount)}
-          icon={<Receipt className="w-5 h-5" />}
-          accent="neutral"
+          subtitle="Net after expenses"
         />
         <StatCard
           label="Low Stock Alerts"
-          value={String(kpis.lowStockCount)}
+          value={kpis.lowStockCount}
           icon={<AlertTriangle className="w-5 h-5" />}
           accent="warning"
+          subtitle="At or below threshold"
         />
         <StatCard
           label="Pending Udhar"
-          value={formatCurrency(kpis.pendingUdharTotal, { decimals: 0 })}
+          value={kpis.pendingUdharTotal}
+          isCurrency
           icon={<CreditCard className="w-5 h-5" />}
           accent="critical"
+          subtitle="Customer credit due"
         />
       </motion.div>
 
-      <motion.div variants={item} className="flex gap-3 flex-wrap">
+      {/* Quick Actions */}
+      <motion.div variants={item} className="flex gap-2.5 flex-wrap">
         <Link href="/billing">
           <SpringPressable>
-            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-sm font-medium text-[#0071E3]">
+            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-xs sm:text-sm font-medium text-[#0071E3]">
               <Plus className="w-4 h-4" />
               New Bill
             </div>
@@ -137,21 +185,15 @@ export default function DashboardPage() {
         </Link>
         <Link href="/inventory">
           <SpringPressable>
-            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-sm font-medium text-[#34C759]">
+            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-xs sm:text-sm font-medium text-[#248A3D]">
               <Package className="w-4 h-4" />
               Add Stock
             </div>
           </SpringPressable>
         </Link>
-        <SpringPressable onClick={() => setVoiceDrawerOpen(true)}>
-          <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-sm font-medium text-[#5856D6]">
-            <Mic className="w-4 h-4" />
-            Ask NYEE Voice
-          </div>
-        </SpringPressable>
         <Link href="/expenses">
           <SpringPressable>
-            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-sm font-medium text-[#FF9F0A]">
+            <div className="flex items-center gap-2 px-4 py-2.5 rounded-full glass-card text-xs sm:text-sm font-medium text-[#B25000]">
               <Wallet className="w-4 h-4" />
               Record Expense
             </div>
@@ -159,97 +201,76 @@ export default function DashboardPage() {
         </Link>
       </motion.div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <motion.div variants={item} className="lg:col-span-2">
-          <GlassCard className="p-5">
-            <h3 className="text-sm font-semibold text-[#1D1D1F] mb-4">
-              Sales Trend (Last 7 Days)
-            </h3>
-            <div className="h-[240px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={salesTrend}>
-                  <defs>
-                    <linearGradient id="salesGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#0071E3" stopOpacity={0.22} />
-                      <stop offset="95%" stopColor="#0071E3" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.05)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#6E6E73" }} />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: "#6E6E73" }}
-                    tickFormatter={(v) => `₹${(Number(v) / 1000).toFixed(0)}k`}
-                  />
-                  <Tooltip
-                    formatter={(value) => [formatCurrency(Number(value ?? 0), { decimals: 0 }), "Sales"]}
-                    contentStyle={{
-                      background: "rgba(255,255,255,0.92)",
-                      border: "1px solid rgba(0,0,0,0.08)",
-                      borderRadius: 12,
-                      fontSize: 12,
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="amount"
-                    stroke="#0071E3"
-                    strokeWidth={2}
-                    fill="url(#salesGrad)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </GlassCard>
-        </motion.div>
+      {/* 7-Day Trend */}
+      <motion.div variants={item}>
+        <GlassCard className="p-4 sm:p-5">
+          <h3 className="text-sm font-semibold text-[#1D1D1F] mb-3">
+            Sales Trend (Last 7 Days)
+          </h3>
+          <div className="h-[200px] sm:h-[220px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={salesTrend}>
+                <defs>
+                  <linearGradient id="salesGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#0071E3" stopOpacity={0.2} />
+                    <stop offset="95%" stopColor="#0071E3" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.05)" />
+                <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#6E6E73" }} />
+                <YAxis
+                  tick={{ fontSize: 11, fill: "#6E6E73" }}
+                  tickFormatter={(v) => `₹${(Number(v) / 1000).toFixed(0)}k`}
+                />
+                <Tooltip
+                  formatter={(value) => [
+                    formatCurrency(Number(value ?? 0), { decimals: 0 }),
+                    "Sales",
+                  ]}
+                  contentStyle={{
+                    background: "rgba(255,255,255,0.92)",
+                    border: "1px solid rgba(0,0,0,0.08)",
+                    borderRadius: 12,
+                    fontSize: 12,
+                  }}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="amount"
+                  stroke="#0071E3"
+                  strokeWidth={2}
+                  fill="url(#salesGrad)"
+                  animationDuration={450}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </GlassCard>
+      </motion.div>
 
+      {/* Recent Transactions & Low Stock Alerts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
         <motion.div variants={item}>
-          <GlassCard className="p-5 h-full">
-            <h3 className="text-sm font-semibold text-[#1D1D1F] mb-4">Top Categories</h3>
-            <div className="space-y-3">
-              {topCategories.map(([cat, rev]) => (
-                <div key={cat} className="flex items-center justify-between py-1">
-                  <span className="text-sm text-[#1D1D1F] font-medium">{cat}</span>
-                  <span className="text-sm font-semibold tabular-nums text-[#0071E3]">
-                    {formatCurrency(rev, { decimals: 0 })}
-                  </span>
-                </div>
-              ))}
-              {topCategories.length === 0 && (
-                <p className="text-sm text-[#6E6E73]">No sales data yet</p>
-              )}
+          <GlassCard className="p-4 sm:p-5">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-[#1D1D1F]">Recent Transactions</h3>
+              <Link href="/billing" className="text-xs font-medium text-[#0071E3]">
+                New Bill →
+              </Link>
             </div>
-            <div className="mt-6 pt-4 border-t border-black/[0.06]">
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-[#6E6E73] mb-3">
-                Top Pending Udhar
-              </h4>
-              <div className="space-y-2">
-                {topUdharCustomers.map((c) => (
-                  <div key={c.id} className="flex items-center justify-between text-xs">
-                    <span className="text-[#1D1D1F] truncate pr-2">{c.name}</span>
-                    <span className="font-semibold tabular-nums text-[#FF3B30]">
-                      {formatCurrency(c.udharBalance, { decimals: 0 })}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </GlassCard>
-        </motion.div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <motion.div variants={item}>
-          <GlassCard className="p-5">
-            <h3 className="text-sm font-semibold text-[#1D1D1F] mb-4">Recent Sales</h3>
             <div className="space-y-2">
               {sales.slice(0, 5).map((s) => (
                 <SpringPressable key={s.id} className="w-full">
                   <div className="flex items-center justify-between py-2 px-3 rounded-xl hover:bg-black/[0.02] transition-colors w-full">
-                    <div>
-                      <p className="text-sm font-medium text-[#1D1D1F]">{s.invoiceNumber}</p>
-                      <p className="text-xs text-[#6E6E73]">{s.customerName || "Walk-in"}</p>
+                    <div className="min-w-0 pr-2">
+                      <p className="text-sm font-medium text-[#1D1D1F] truncate">
+                        {s.invoiceNumber}
+                      </p>
+                      <p className="text-xs text-[#6E6E73] truncate">
+                        {s.customerName || "Walk-in"}
+                      </p>
                     </div>
-                    <div className="text-right">
+                    <div className="text-right shrink-0">
                       <p className="text-sm font-semibold tabular-nums text-[#1D1D1F]">
                         {formatCurrency(s.grandTotal, { decimals: 0 })}
                       </p>
@@ -271,18 +292,31 @@ export default function DashboardPage() {
         </motion.div>
 
         <motion.div variants={item}>
-          <GlassCard className="p-5">
-            <h3 className="text-sm font-semibold text-[#1D1D1F] mb-4">Low Stock Alerts</h3>
-            <div className="space-y-3">
+          <GlassCard className="p-4 sm:p-5">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-[#1D1D1F]">Low Stock Alerts</h3>
+              <Link href="/inventory" className="text-xs font-medium text-[#0071E3]">
+                View Inventory →
+              </Link>
+            </div>
+            <div className="space-y-2.5">
               {lowStockItems.slice(0, 5).map(({ product, variant }) => (
-                <div key={variant.id} className="flex items-center justify-between py-1.5">
-                  <div>
-                    <p className="text-sm font-medium text-[#1D1D1F]">{product.name}</p>
-                    <p className="text-xs text-[#6E6E73]">
+                <div
+                  key={variant.id}
+                  className="flex items-center justify-between py-1.5 gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-[#1D1D1F] truncate">
+                      {product.name}
+                    </p>
+                    <p className="text-xs text-[#6E6E73] truncate">
                       {variant.size} / {variant.color} · {variant.sku}
                     </p>
                   </div>
-                  <Badge variant={variant.stockQty === 0 ? "danger" : "warning"} size="sm">
+                  <Badge
+                    variant={variant.stockQty === 0 ? "danger" : "warning"}
+                    size="sm"
+                  >
                     {variant.stockQty} left
                   </Badge>
                 </div>

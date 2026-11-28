@@ -4,6 +4,12 @@ import {
   type VoiceDataCard,
   type VoiceLanguage,
 } from "@/lib/store";
+import {
+  dbAdjustStockAtomic,
+  dbCreateSaleAtomic,
+  dbInsertExpense,
+  dbRecordUdharPaymentAtomic,
+} from "@/lib/supabase/sync";
 import type { Product, ProductVariant } from "@/lib/types";
 import type { ParsedVoiceIntent, VoiceIntentType } from "@/lib/voice/intents";
 
@@ -28,6 +34,13 @@ export interface ConfirmationCardData {
   payload: Record<string, unknown>;
 }
 
+export interface UndoActionData {
+  id: string;
+  intent: VoiceIntentType;
+  label: string;
+  payload: Record<string, unknown>;
+}
+
 export interface VoiceExecutionResult {
   status: "executed" | "pending_confirmation" | "confirmed" | "cancelled" | "error";
   intent: VoiceIntentType;
@@ -37,11 +50,26 @@ export interface VoiceExecutionResult {
   requiresConfirmation: boolean;
   dataCards: VoiceDataCard[];
   confirmationData?: ConfirmationCardData;
+  undoData?: UndoActionData;
 }
 
 interface FlatVariant {
   product: Product;
   variant: ProductVariant;
+}
+
+let lastWriteSignature = "";
+let lastWriteTimestamp = 0;
+const DUPLICATE_WINDOW_MS = 8000;
+
+function isDuplicateWrite(signature: string): boolean {
+  const now = Date.now();
+  if (signature === lastWriteSignature && now - lastWriteTimestamp < DUPLICATE_WINDOW_MS) {
+    return true;
+  }
+  lastWriteSignature = signature;
+  lastWriteTimestamp = now;
+  return false;
 }
 
 function formatINR(amount: number): string {
@@ -54,7 +82,7 @@ function getAllFlatVariants(products: Product[]): FlatVariant[] {
     .flatMap((product) => product.variants.map((variant) => ({ product, variant })));
 }
 
-function matchVariants(
+function matchVariantsStrict(
   products: Product[],
   productQuery?: string,
   color?: string,
@@ -66,6 +94,10 @@ function matchVariants(
     .split(/\s+/)
     .map((t) => t.replace(/s$/, ""))
     .filter((t) => t.length > 1);
+
+  if (queryTokens.length === 0 && !color && !size) {
+    return [];
+  }
 
   const scored = flat
     .map((item) => {
@@ -93,12 +125,9 @@ function matchVariants(
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score);
 
-  if (scored.length > 0) {
-    const topScore = scored[0].score;
-    return scored.filter((s) => s.score >= Math.max(3, topScore - 2)).map((s) => s.item);
-  }
-
-  return flat.slice(0, 4);
+  if (scored.length === 0) return [];
+  const topScore = scored[0].score;
+  return scored.filter((s) => s.score >= Math.max(3, topScore - 1)).map((s) => s.item);
 }
 
 function logAudit(
@@ -131,17 +160,19 @@ export function executeVoiceIntent(
     (typeof _sourceOrStore === "object" && _sourceOrStore !== null
       ? _sourceOrStore
       : useNyeeStore.getState());
+  const autoExecute = store.voiceAutoExecute;
 
   switch (parsed.intent) {
     case "get_stock": {
-      const matches = matchVariants(
+      const matches = matchVariantsStrict(
         store.products.list,
         parsed.params.productQuery as string | undefined,
         parsed.params.color as string | undefined,
         parsed.params.size as string | undefined
       );
+      const listToShow = matches.length > 0 ? matches : getAllFlatVariants(store.products.list).slice(0, 4);
 
-      if (matches.length === 0) {
+      if (listToShow.length === 0) {
         const msg =
           language === "te-IN"
             ? "మీరు అడిగిన వస్తువు స్టాక్‌లో కనిపించలేదు."
@@ -158,8 +189,8 @@ export function executeVoiceIntent(
         };
       }
 
-      const totalQty = matches.reduce((sum, m) => sum + m.variant.stockQty, 0);
-      const dataCards: VoiceDataCard[] = matches.slice(0, 4).map(({ product, variant }) => ({
+      const totalQty = listToShow.reduce((sum, m) => sum + m.variant.stockQty, 0);
+      const dataCards: VoiceDataCard[] = listToShow.slice(0, 4).map(({ product, variant }) => ({
         title: product.name,
         subtitle: `${variant.color} · Size ${variant.size} · ${variant.sku}`,
         value: `${variant.stockQty} pcs`,
@@ -177,11 +208,11 @@ export function executeVoiceIntent(
               : "green",
       }));
 
-      const first = matches[0];
+      const first = listToShow[0];
       const msg =
         language === "te-IN"
           ? `${first.product.name} (${first.variant.size}) మొత్తం ${totalQty} పీసులు స్టాక్‌లో ఉన్నాయి.`
-          : `Found ${totalQty} pcs across ${matches.length} matching variant(s). Top match: ${first.product.name} (${first.variant.color}, ${first.variant.size}) has ${first.variant.stockQty} pcs.`;
+          : `Found ${totalQty} pcs across ${listToShow.length} matching variant(s). Top match: ${first.product.name} (${first.variant.color}, ${first.variant.size}) has ${first.variant.stockQty} pcs.`;
 
       logAudit(store, parsed.rawText, parsed.intent, { totalQty }, msg, "Executed");
       return {
@@ -291,7 +322,7 @@ export function executeVoiceIntent(
         badgeTone: item.variant.stockQty === 0 ? "rose" : "amber",
       }));
 
-      const msg = `There are ${lowItems.length} variant(s) at or below reorder threshold. Ready to prepare a purchase order.`;
+      const msg = `There are ${lowItems.length} variant(s) at or below reorder threshold.`;
       logAudit(store, parsed.rawText, parsed.intent, { count: lowItems.length }, msg, "Executed");
       return {
         status: "executed",
@@ -358,25 +389,167 @@ export function executeVoiceIntent(
       };
     }
 
-    // WRITE INTENTS (Always return ConfirmationCardData first!)
+    case "get_tomorrow_plan": {
+      const lowItems = store.inventory.lowStockItems;
+      const pendingJobs = store.tailoring.jobs.filter((j) => j.status === "Pending");
+      const udharDue = store.customers.list
+        .filter((c) => c.udharBalance > 0)
+        .sort((a, b) => b.udharBalance - a.udharBalance);
+      const topSale = store.sales.history[0];
+
+      const dataCards: VoiceDataCard[] = [
+        {
+          title: "1. Morning Restock Priority",
+          subtitle: lowItems[0]
+            ? `${lowItems[0].product.name} (${lowItems[0].variant.size}) + ${Math.max(0, lowItems.length - 1)} more`
+            : "All inventory above threshold",
+          value: `${lowItems.length} SKU(s)`,
+          badge: lowItems.length > 0 ? "Action" : "OK",
+          badgeTone: lowItems.length > 0 ? "amber" : "green",
+        },
+        {
+          title: "2. Tailoring & Alteration Prep",
+          subtitle: pendingJobs[0]
+            ? `${pendingJobs[0].customerName} (${pendingJobs[0].type})`
+            : "No pending alterations",
+          value: `${pendingJobs.length} job(s)`,
+          badge: "Schedule",
+          badgeTone: "blue",
+        },
+        {
+          title: "3. Udhar Follow-ups",
+          subtitle: udharDue[0]
+            ? `Top due: ${udharDue[0].name} (${formatINR(udharDue[0].udharBalance)})`
+            : "No pending dues",
+          value: `${udharDue.length} customer(s)`,
+          badge: udharDue.length > 0 ? "Collect" : "Clear",
+          badgeTone: udharDue.length > 0 ? "rose" : "green",
+        },
+      ];
+
+      const msg = `Tomorrow's plan for ${store.auth.currentShop.name}: Restock ${lowItems.length} low-stock SKU(s), coordinate ${pendingJobs.length} pending tailoring job(s), and follow up with ${udharDue.length} Udhar customer(s).${topSale ? ` Recent demand led by ${topSale.items[0]?.productName ?? "popular items"}.` : ""}`;
+      logAudit(store, parsed.rawText, parsed.intent, {}, msg, "Executed");
+      return {
+        status: "executed",
+        intent: parsed.intent,
+        intentLabel: "Tomorrow's Prep Plan",
+        responseText: msg,
+        speechText: msg,
+        requiresConfirmation: false,
+        dataCards,
+      };
+    }
+
+    // WRITE INTENTS — Auto-execute when clear & validated (or return ConfirmationCard if manual mode)
     case "add_stock": {
-      const qty = Math.max(1, Number(parsed.params.quantity ?? 10));
-      const matches = matchVariants(
-        store.products.list,
-        parsed.params.productQuery as string | undefined,
-        parsed.params.color as string | undefined,
-        parsed.params.size as string | undefined
-      );
-      const target = matches[0];
-      if (!target) {
+      const qty = Number(parsed.params.quantity ?? 0);
+      const productQuery = (parsed.params.productQuery as string | undefined)?.trim();
+
+      if (!productQuery) {
         return {
           status: "error",
           intent: parsed.intent,
           intentLabel: parsed.displayText,
-          responseText: "Could not find a matching product variant to restock.",
+          responseText: "Which product would you like to add stock to?",
+          speechText: "Which product should I restock?",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+      if (!qty || qty <= 0) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: `How many units of "${productQuery}" should I add?`,
+          speechText: "How many units should I add?",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const matches = matchVariantsStrict(
+        store.products.list,
+        productQuery,
+        parsed.params.color as string | undefined,
+        parsed.params.size as string | undefined
+      );
+
+      if (matches.length === 0) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: `No product matched "${productQuery}". Please check the product name.`,
           speechText: "Product not found.",
           requiresConfirmation: false,
           dataCards: [],
+        };
+      }
+
+      const distinctProductIds = new Set(matches.map((m) => m.product.id));
+      if (distinctProductIds.size > 1 && !(parsed.params.size || parsed.params.color)) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Clarify Product",
+          responseText: `Multiple products matched "${productQuery}". Which one do you mean?`,
+          speechText: "Multiple products matched. Please specify which one.",
+          requiresConfirmation: false,
+          dataCards: matches.slice(0, 4).map((m) => ({
+            title: m.product.name,
+            subtitle: `${m.variant.size} · ${m.variant.color}`,
+            value: `${m.variant.stockQty} pcs`,
+            badge: m.variant.sku,
+            badgeTone: "blue",
+          })),
+        };
+      }
+
+      const target = matches[0];
+      const sig = `add_stock:${target.variant.id}:${qty}`;
+      if (isDuplicateWrite(sig)) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Duplicate Prevented",
+          responseText: "This stock update was just executed. Skipped duplicate command.",
+          speechText: "Duplicate command prevented.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      if (autoExecute) {
+        const before = target.variant.stockQty;
+        store.inventory.updateStock(target.product.id, target.variant.id, qty);
+        const msg =
+          language === "te-IN"
+            ? `${target.product.name} (${target.variant.size}) స్టాక్‌కు ${qty} పీసులు చేర్చాము. కొత్త స్టాక్: ${before + qty}.`
+            : `Added ${qty} pcs to ${target.product.name} (${target.variant.size}, ${target.variant.color}). Stock: ${before} → ${before + qty} pcs.`;
+        logAudit(store, parsed.rawText, parsed.intent, { qty, sku: target.variant.sku }, msg, "Executed");
+        return {
+          status: "executed",
+          intent: parsed.intent,
+          intentLabel: "Stock Updated",
+          responseText: msg,
+          speechText: msg,
+          requiresConfirmation: false,
+          dataCards: [
+            {
+              title: target.product.name,
+              subtitle: `${target.variant.size} · ${target.variant.color}`,
+              value: `${before + qty} pcs`,
+              badge: `+${qty} added`,
+              badgeTone: "green",
+            },
+          ],
+          undoData: {
+            id: `undo_${Date.now()}`,
+            intent: "add_stock",
+            label: `Undo +${qty} stock`,
+            payload: { productId: target.product.id, variantId: target.variant.id, qty },
+          },
         };
       }
 
@@ -422,9 +595,23 @@ export function executeVoiceIntent(
     case "create_bill": {
       const qty = Math.max(1, Number(parsed.params.quantity ?? 1));
       const customerName = (parsed.params.customerName as string | undefined) || "Walk-in Customer";
-      const matches = matchVariants(
+      const productQuery = (parsed.params.productQuery as string | undefined)?.trim();
+
+      if (!productQuery) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: "Which product should I add to the bill?",
+          speechText: "Which product should I bill?",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const matches = matchVariantsStrict(
         store.products.list,
-        parsed.params.productQuery as string | undefined,
+        productQuery,
         parsed.params.color as string | undefined,
         parsed.params.size as string | undefined
       );
@@ -434,16 +621,93 @@ export function executeVoiceIntent(
           status: "error",
           intent: parsed.intent,
           intentLabel: parsed.displayText,
-          responseText: "Could not find a matching product to bill.",
+          responseText: `Could not find "${productQuery}" in inventory.`,
           speechText: "Product not found.",
           requiresConfirmation: false,
           dataCards: [],
         };
       }
 
-      const subtotal = target.variant.sellingPrice * qty;
-      const gst = Math.round((subtotal * target.variant.gstPercent) / 100);
-      const total = subtotal + gst;
+      if (target.variant.stockQty < qty) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Insufficient Stock",
+          responseText: `Only ${target.variant.stockQty} pcs of ${target.product.name} (${target.variant.size}) available in stock.`,
+          speechText: `Only ${target.variant.stockQty} pieces available.`,
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const sig = `create_bill:${target.variant.id}:${qty}:${customerName}`;
+      if (isDuplicateWrite(sig)) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Duplicate Prevented",
+          responseText: "This bill was just created. Skipped duplicate command.",
+          speechText: "Duplicate bill prevented.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const taxable = target.variant.sellingPrice * qty;
+      const cgst = Math.round(((taxable * target.variant.gstPercent) / 200) * 100) / 100;
+      const sgst = cgst;
+      const total = Math.round(taxable + cgst + sgst);
+
+      if (autoExecute) {
+        const sale = store.sales.createSale({
+          customerName,
+          paymentMethod: "Cash",
+          items: [
+            {
+              product_id: target.product.id,
+              variant_id: target.variant.id,
+              productName: target.product.name,
+              variantLabel: `${target.variant.size} / ${target.variant.color}`,
+              sku: target.variant.sku,
+              qty,
+              unitPrice: target.variant.sellingPrice,
+              mrp: target.variant.mrp,
+              discountPercent: 0,
+              discountAmount: 0,
+              taxableAmount: taxable,
+              gstPercent: target.variant.gstPercent,
+              cgst,
+              sgst,
+              lineTotal: taxable + cgst + sgst,
+            },
+          ],
+        });
+        const msg = `Bill ${sale.invoiceNumber} created for ${customerName}: ${qty}x ${target.product.name} (${formatINR(sale.grandTotal)}).`;
+        logAudit(store, parsed.rawText, parsed.intent, { invoice: sale.invoiceNumber }, msg, "Executed");
+        return {
+          status: "executed",
+          intent: parsed.intent,
+          intentLabel: "Bill Created",
+          responseText: msg,
+          speechText: msg,
+          requiresConfirmation: false,
+          dataCards: [
+            {
+              title: sale.invoiceNumber,
+              subtitle: `${customerName} · ${qty}x ${target.product.name}`,
+              value: formatINR(sale.grandTotal),
+              badge: "Paid",
+              badgeTone: "green",
+            },
+          ],
+          undoData: {
+            id: `undo_${Date.now()}`,
+            intent: "create_bill",
+            label: "Restock billed item",
+            payload: { productId: target.product.id, variantId: target.variant.id, qty },
+          },
+        };
+      }
 
       const conf: ConfirmationCardData = {
         id: `conf_${Date.now()}`,
@@ -492,10 +756,75 @@ export function executeVoiceIntent(
     }
 
     case "record_expense": {
-      const amount = Math.max(1, Number(parsed.params.amount ?? 200));
-      const category = (parsed.params.category as string | undefined) || "electricity";
+      const amount = Number(parsed.params.amount ?? 0);
+      if (!amount || amount <= 0) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: "What is the expense amount in rupees?",
+          speechText: "Please specify the expense amount.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const rawCategory = String(parsed.params.category ?? "electricity");
+      const allowedCategories = ["chai", "electricity", "staff advance", "transport", "tailoring"] as const;
+      const category = (allowedCategories.find((c) => c === rawCategory) ?? "electricity") as
+        | "chai"
+        | "electricity"
+        | "staff advance"
+        | "transport"
+        | "tailoring";
       const description =
         (parsed.params.description as string | undefined) || `Shop ${category} expense`;
+
+      const sig = `record_expense:${category}:${amount}`;
+      if (isDuplicateWrite(sig)) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Duplicate Prevented",
+          responseText: "This expense was just recorded. Skipped duplicate command.",
+          speechText: "Duplicate expense prevented.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      if (autoExecute) {
+        store.expenses.addExpense({
+          category,
+          amount,
+          description,
+          paymentMode: "Cash",
+          recordedBy: store.auth.currentUser?.name ?? "Owner",
+          date: new Date().toISOString().split("T")[0],
+        });
+        const msg =
+          language === "te-IN"
+            ? `${formatINR(amount)} (${category}) ఖర్చు నమోదు చేయబడింది.`
+            : `Recorded ${formatINR(amount)} expense for ${description}.`;
+        logAudit(store, parsed.rawText, parsed.intent, { amount, category }, msg, "Executed");
+        return {
+          status: "executed",
+          intent: parsed.intent,
+          intentLabel: "Expense Recorded",
+          responseText: msg,
+          speechText: msg,
+          requiresConfirmation: false,
+          dataCards: [
+            {
+              title: description,
+              subtitle: `Category: ${category} · Cash`,
+              value: formatINR(amount),
+              badge: "Recorded",
+              badgeTone: "amber",
+            },
+          ],
+        };
+      }
 
       const conf: ConfirmationCardData = {
         id: `conf_${Date.now()}`,
@@ -537,22 +866,83 @@ export function executeVoiceIntent(
     }
 
     case "record_udhar_payment": {
-      const amount = Math.max(1, Number(parsed.params.amount ?? 500));
+      const amount = Number(parsed.params.amount ?? 0);
+      if (!amount || amount <= 0) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: "How much Udhar payment did the customer make?",
+          speechText: "Please specify the payment amount.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
       const customerQuery = ((parsed.params.customerName as string | undefined) ?? "").toLowerCase();
-      const customer =
-        store.customers.list.find(
-          (c) => customerQuery && c.name.toLowerCase().includes(customerQuery)
-        ) ?? store.customers.list.find((c) => c.udharBalance > 0);
+      if (!customerQuery) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: parsed.displayText,
+          responseText: "Which customer made this Udhar payment?",
+          speechText: "Which customer paid?",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      const customer = store.customers.list.find((c) =>
+        c.name.toLowerCase().includes(customerQuery)
+      );
 
       if (!customer) {
         return {
           status: "error",
           intent: parsed.intent,
           intentLabel: parsed.displayText,
-          responseText: "No customer with pending Udhar found.",
+          responseText: `No customer matched "${parsed.params.customerName}".`,
           speechText: "Customer not found.",
           requiresConfirmation: false,
           dataCards: [],
+        };
+      }
+
+      const sig = `udhar_pay:${customer.id}:${amount}`;
+      if (isDuplicateWrite(sig)) {
+        return {
+          status: "error",
+          intent: parsed.intent,
+          intentLabel: "Duplicate Prevented",
+          responseText: "This Udhar payment was just recorded. Skipped duplicate command.",
+          speechText: "Duplicate payment prevented.",
+          requiresConfirmation: false,
+          dataCards: [],
+        };
+      }
+
+      if (autoExecute) {
+        const before = customer.udharBalance;
+        store.customers.recordUdharPayment(customer.id, amount, "Cash", "Recorded via NYEE Voice");
+        const after = Math.max(0, before - amount);
+        const msg = `Recorded ${formatINR(amount)} Udhar payment from ${customer.name}. Remaining balance: ${formatINR(after)}.`;
+        logAudit(store, parsed.rawText, parsed.intent, { amount, customer: customer.name }, msg, "Executed");
+        return {
+          status: "executed",
+          intent: parsed.intent,
+          intentLabel: "Udhar Payment Recorded",
+          responseText: msg,
+          speechText: msg,
+          requiresConfirmation: false,
+          dataCards: [
+            {
+              title: customer.name,
+              subtitle: `Paid ${formatINR(amount)}`,
+              value: formatINR(after),
+              badge: after === 0 ? "Settled" : "Balance",
+              badgeTone: after === 0 ? "green" : "blue",
+            },
+          ],
         };
       }
 
@@ -602,6 +992,52 @@ export function executeVoiceIntent(
         0
       );
 
+      if (autoExecute && supplier && lowItems.length > 0) {
+        store.suppliers.addPurchase({
+          supplier_id: supplier.id,
+          supplierName: supplier.name,
+          invoiceNumber: `PO-${Date.now().toString(36).toUpperCase()}`,
+          invoiceDate: new Date().toISOString().split("T")[0],
+          items: lowItems.map((i, idx) => ({
+            id: `pi_${Date.now()}_${idx}`,
+            shop_id: store.auth.currentShop.shop_id,
+            purchase_id: "",
+            product_id: i.product.id,
+            variant_id: i.variant.id,
+            productName: i.product.name,
+            sku: i.variant.sku,
+            qty: Math.max(5, i.deficit + 5),
+            costPrice: i.variant.costPrice,
+            gstPercent: i.variant.gstPercent,
+            taxAmount: 0,
+            lineTotal: i.variant.costPrice * Math.max(5, i.deficit + 5),
+          })),
+          subtotal: totalAmount,
+          totalGst: 0,
+          totalAmount,
+          paidAmount: 0,
+          paymentStatus: "Unpaid",
+          notes: "Generated via NYEE Voice Assistant",
+        });
+        const msg = `Purchase Order created with ${supplier.name} for ${lowItems.length} low-stock item(s) (${formatINR(totalAmount)}).`;
+        logAudit(store, parsed.rawText, parsed.intent, { totalAmount }, msg, "Executed");
+        return {
+          status: "executed",
+          intent: parsed.intent,
+          intentLabel: "PO Created",
+          responseText: msg,
+          speechText: msg,
+          requiresConfirmation: false,
+          dataCards: lowItems.map((i) => ({
+            title: i.product.name,
+            subtitle: `${i.variant.size} · ${i.variant.color}`,
+            value: `+${Math.max(5, i.deficit + 5)} pcs`,
+            badge: "Ordered",
+            badgeTone: "blue",
+          })),
+        };
+      }
+
       const conf: ConfirmationCardData = {
         id: `conf_${Date.now()}`,
         intent: "create_purchase_order",
@@ -641,7 +1077,7 @@ export function executeVoiceIntent(
 
     default: {
       const msg =
-        "I can help check stock, today's sales, best sellers, low-stock items, pending Udhar, tailoring jobs, or draft bills, stock updates, and expenses.";
+        "I can help check stock, today's sales, tomorrow's prep plan, low-stock items, pending Udhar, or automatically add stock, record expenses, and create bills.";
       return {
         status: "executed",
         intent: parsed.intent,
@@ -653,6 +1089,154 @@ export function executeVoiceIntent(
       };
     }
   }
+}
+
+export function undoVoiceAction(
+  undoData: UndoActionData,
+  overrideStore?: NyeeStoreState
+): string {
+  const store = overrideStore ?? useNyeeStore.getState();
+  const { payload } = undoData;
+  if (undoData.intent === "add_stock") {
+    store.inventory.updateStock(
+      String(payload.productId),
+      String(payload.variantId),
+      -Number(payload.qty)
+    );
+    return `Reversed +${payload.qty} stock update.`;
+  }
+  if (undoData.intent === "create_bill") {
+    store.inventory.updateStock(
+      String(payload.productId),
+      String(payload.variantId),
+      Number(payload.qty)
+    );
+    return `Restocked ${payload.qty} billed unit(s).`;
+  }
+  return "Action reversed.";
+}
+
+export async function undoVoiceActionAsync(
+  undoData: UndoActionData,
+  overrideStore?: NyeeStoreState
+): Promise<string> {
+  const store = overrideStore ?? useNyeeStore.getState();
+  const { payload } = undoData;
+  if (store.dataSource === "supabase") {
+    if (undoData.intent === "add_stock") {
+      await dbAdjustStockAtomic(String(payload.variantId), -Number(payload.qty));
+      store.inventory.updateStock(
+        String(payload.productId),
+        String(payload.variantId),
+        -Number(payload.qty),
+        true
+      );
+      return `Database confirmed: reversed +${payload.qty} stock update.`;
+    }
+    return "Financial bill undo requires a formal return/credit note in Billing.";
+  }
+  return undoVoiceAction(undoData, store);
+}
+
+export async function executeVoiceIntentAsync(
+  parsed: ParsedVoiceIntent,
+  language: VoiceLanguage = "en-IN",
+  source: "voice" | "text" | "api" = "voice",
+  overrideStore?: NyeeStoreState
+): Promise<VoiceExecutionResult> {
+  const store = overrideStore ?? useNyeeStore.getState();
+
+  // When Supabase is active and auto-execute is enabled, verify DB write BEFORE
+  // mutating UI state or announcing success.
+  if (store.dataSource === "supabase" && store.voiceAutoExecute) {
+    try {
+      if (parsed.intent === "add_stock") {
+        const qty = Number(parsed.params.quantity ?? 0);
+        const productQuery = (parsed.params.productQuery as string | undefined)?.trim();
+        if (productQuery && qty > 0) {
+          const matches = matchVariantsStrict(
+            store.products.list,
+            productQuery,
+            parsed.params.color as string | undefined,
+            parsed.params.size as string | undefined
+          );
+          if (matches.length === 1 || (matches.length > 0 && (parsed.params.size || parsed.params.color))) {
+            const target = matches[0];
+            await dbAdjustStockAtomic(target.variant.id, qty);
+          }
+        }
+      } else if (parsed.intent === "record_expense") {
+        const amount = Number(parsed.params.amount ?? 0);
+        if (amount > 0) {
+          const category = (parsed.params.category as "chai" | "electricity" | "staff advance" | "transport" | "tailoring" | undefined) ?? "electricity";
+          const description = (parsed.params.description as string | undefined) || `Shop ${category} expense`;
+          await dbInsertExpense({
+            shopId: store.auth.currentShop.id,
+            category,
+            description,
+            amount,
+            paymentMode: "Cash",
+            userId: store.auth.currentUser?.id,
+          });
+        }
+      } else if (parsed.intent === "record_udhar_payment") {
+        const amount = Number(parsed.params.amount ?? 0);
+        const q = ((parsed.params.customerName as string | undefined) ?? "").toLowerCase();
+        const customer = q ? store.customers.list.find((c) => c.name.toLowerCase().includes(q)) : undefined;
+        if (customer && amount > 0) {
+          await dbRecordUdharPaymentAtomic(customer.id, amount, "Recorded via NYEE Voice");
+        }
+      } else if (parsed.intent === "create_bill") {
+        const qty = Math.max(1, Number(parsed.params.quantity ?? 1));
+        const productQuery = (parsed.params.productQuery as string | undefined)?.trim();
+        if (productQuery) {
+          const matches = matchVariantsStrict(
+            store.products.list,
+            productQuery,
+            parsed.params.color as string | undefined,
+            parsed.params.size as string | undefined
+          );
+          const target = matches[0];
+          if (target && target.variant.stockQty >= qty) {
+            const taxable = target.variant.sellingPrice * qty;
+            const cgst = Math.round(((taxable * target.variant.gstPercent) / 200) * 100) / 100;
+            await dbCreateSaleAtomic({
+              invoiceNumber: `INV-${Date.now().toString(36).toUpperCase()}`,
+              paymentMode: "Cash",
+              items: [
+                {
+                  variant_id: target.variant.id,
+                  product_name: target.product.name,
+                  variant_info: `${target.variant.size} / ${target.variant.color}`,
+                  quantity: qty,
+                  unit_price: target.variant.sellingPrice,
+                  discount_percent: 0,
+                  gst_percent: target.variant.gstPercent,
+                  cgst_amount: cgst,
+                  sgst_amount: cgst,
+                  line_total: taxable + cgst * 2,
+                },
+              ],
+              idempotencyKey: `voice_${Date.now()}`,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Database rejected the operation.";
+      return {
+        status: "error",
+        intent: parsed.intent,
+        intentLabel: "Database Error",
+        responseText: msg,
+        speechText: "Could not complete operation. " + msg,
+        requiresConfirmation: false,
+        dataCards: [],
+      };
+    }
+  }
+
+  return executeVoiceIntent(parsed, language, source, store);
 }
 
 export function confirmVoiceAction(

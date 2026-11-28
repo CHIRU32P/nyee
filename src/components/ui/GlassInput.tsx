@@ -164,10 +164,10 @@ export const GlassSelect = React.forwardRef<
         >
           {options
             ? options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))
             : children}
         </select>
         <ChevronDown className="w-4 h-4 text-[#6E6E73] pointer-events-none absolute right-3" />

@@ -33,9 +33,9 @@ export interface SpringPressableProps {
 
 export const SPRING_TRANSITION = {
   type: "spring" as const,
-  stiffness: 500,
-  damping: 30,
-  mass: 0.8,
+  stiffness: 480,
+  damping: 32,
+  mass: 0.7,
 };
 
 const MOTION_COMPONENTS: Record<

@@ -39,7 +39,7 @@ export function Sidebar() {
     <motion.aside
       animate={{ width: collapsed ? 72 : 240 }}
       transition={{ type: "spring", stiffness: 400, damping: 30 }}
-      className="glass-sidebar h-screen flex flex-col py-4 relative z-20 shrink-0"
+      className="glass-sidebar hidden md:flex h-screen flex-col py-4 relative z-20 shrink-0"
     >
       {/* Brand */}
       <div className="px-4 mb-6 flex items-center gap-3">

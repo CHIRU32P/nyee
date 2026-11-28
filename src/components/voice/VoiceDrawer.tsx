@@ -42,8 +42,10 @@ import { parseVoiceIntent, type VoiceIntentType } from "@/lib/voice/intents";
 import {
   cancelVoiceAction,
   confirmVoiceAction,
-  executeVoiceIntent,
+  executeVoiceIntentAsync,
+  undoVoiceActionAsync,
   type ConfirmationCardData,
+  type UndoActionData,
 } from "@/lib/voice/executor";
 import {
   getSpeechCapabilities,
@@ -137,6 +139,7 @@ export function VoiceDrawer() {
   const [dataCards, setDataCards] = useState<VoiceDataCard[]>([]);
   const [pendingConfirmation, setPendingConfirmation] =
     useState<ConfirmationCardData | null>(null);
+  const [undoAction, setUndoAction] = useState<UndoActionData | null>(null);
   const [activeInteractionId, setActiveInteractionId] = useState<string | null>(
     null
   );
@@ -149,13 +152,14 @@ export function VoiceDrawer() {
       if (!cleaned) return;
 
       setSpeechError(null);
+      setUndoAction(null);
       setTranscript(cleaned);
       setInterimTranscript("");
       lastFinalTranscriptRef.current = cleaned;
       setVoiceStatus("processing");
 
-      // Parse intent locally and optionally enrich via API route
       let parsed = parseVoiceIntent(cleaned);
+      const stateSnapshot = useNyeeStore.getState();
 
       try {
         const res = await fetch("/api/voice/command", {
@@ -164,7 +168,10 @@ export function VoiceDrawer() {
           body: JSON.stringify({
             transcript: cleaned,
             language: voiceLanguage,
-            parseOnly: true,
+            shopContext: {
+              productNames: stateSnapshot.products.list.map((p) => p.name),
+              customerNames: stateSnapshot.customers.list.map((c) => c.name),
+            },
           }),
         });
         if (res.ok) {
@@ -185,12 +192,14 @@ export function VoiceDrawer() {
         confidence: parsed.confidence,
       });
 
-      const result = executeVoiceIntent(parsed, voiceLanguage, source);
+      setVoiceStatus("executing");
+      const result = await executeVoiceIntentAsync(parsed, voiceLanguage, source);
       const interactionId = `vx-${Date.now()}`;
 
       setResponseText(result.responseText);
       setDataCards(result.dataCards);
       setPendingConfirmation(result.confirmationData ?? null);
+      setUndoAction(result.undoData ?? null);
       setActiveInteractionId(interactionId);
 
       addVoiceInteraction({
@@ -206,18 +215,37 @@ export function VoiceDrawer() {
         timestamp: new Date().toISOString(),
       });
 
-      if (ttsEnabled && result.speechText) {
+      if (result.status === "error") {
+        setVoiceStatus("error");
+      } else if (ttsEnabled && result.speechText) {
         setVoiceStatus("speaking");
         const started = speakText(result.speechText, {
           language: voiceLanguage,
-          onEnd: () => setVoiceStatus("idle"),
+          onEnd: () => {
+            setVoiceStatus("completed");
+            setTimeout(() => {
+              if (useNyeeStore.getState().voiceStatus === "completed") {
+                setVoiceStatus("idle");
+              }
+            }, 1500);
+          },
           onError: () => setVoiceStatus("idle"),
         });
         if (!started) {
-          setVoiceStatus("idle");
+          setVoiceStatus("completed");
+          setTimeout(() => {
+            if (useNyeeStore.getState().voiceStatus === "completed") {
+              setVoiceStatus("idle");
+            }
+          }, 1500);
         }
       } else {
-        setVoiceStatus("idle");
+        setVoiceStatus("completed");
+        setTimeout(() => {
+          if (useNyeeStore.getState().voiceStatus === "completed") {
+            setVoiceStatus("idle");
+          }
+        }, 1500);
       }
     },
     [addVoiceInteraction, setVoiceStatus, ttsEnabled, voiceLanguage]
@@ -371,8 +399,8 @@ export function VoiceDrawer() {
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
                     NYEE Voice Assistant
                   </h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    English & తెలుగు / Tenglish Retail AI
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 capitalize">
+                    State: {voiceStatus} · {voiceLanguage === "en-IN" ? "EN" : "తెలుగు"}
                   </p>
                 </div>
               </div>
@@ -562,11 +590,33 @@ export function VoiceDrawer() {
                   {responseText}
                 </p>
 
+                {undoAction && (
+                  <div className="flex justify-end">
+                    <GlassButton
+                      variant="secondary"
+                      size="sm"
+                      onClick={async () => {
+                        try {
+                          const msg = await undoVoiceActionAsync(undoAction);
+                          setUndoAction(null);
+                          setResponseText(msg);
+                        } catch (err) {
+                          setResponseText(
+                            err instanceof Error ? err.message : "Could not reverse action."
+                          );
+                        }
+                      }}
+                    >
+                      {undoAction.label}
+                    </GlassButton>
+                  </div>
+                )}
+
                 {dataCards.length > 0 && (
                   <div className="space-y-2 pt-1">
-                    {dataCards.map((card) => (
+                    {dataCards.map((card, cardIdx) => (
                       <div
-                        key={card.id}
+                        key={card.id ?? `${card.title}-${cardIdx}`}
                         className="rounded-xl border border-white/50 dark:border-white/10 bg-white/60 dark:bg-white/[0.04] p-3"
                       >
                         <div className="flex items-start justify-between gap-2">

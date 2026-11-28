@@ -10,6 +10,7 @@ export type VoiceIntentType =
   | "get_tailoring_status"
   | "record_udhar_payment"
   | "create_purchase_order"
+  | "get_tomorrow_plan"
   | "unknown";
 
 export interface ParsedVoiceParams {
@@ -440,7 +441,22 @@ export function parseVoiceIntent(rawText: string): ParsedVoiceIntent {
     };
   }
 
-  // 8. Get Daily Sales & Profit
+  // 8. Tomorrow's Preparation Plan
+  if (
+    /(tomorrow|repati|repaki|prep|preparation|briefing|plan\s*for\s*tomorrow)/.test(lower)
+  ) {
+    return {
+      intent: "get_tomorrow_plan",
+      label: "Tomorrow's Prep Plan",
+      confidence: 0.95,
+      params: { timeframe: "today" },
+      requiresConfirmation: false,
+      displayText: "Generate tomorrow's shop preparation plan",
+      rawText: trimmed,
+    };
+  }
+
+  // 9. Get Daily Sales & Profit
   if (
     /(sales|profit|revenue|turnover|earning|income|ammu|laabham|dabbulu)/.test(lower) &&
     /(today|eeroju|eroju|daily|total|entha)/.test(lower)

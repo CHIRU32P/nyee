@@ -35,10 +35,27 @@ export function VoiceOrb({ onActivate }: VoiceOrbProps) {
   }, [setVoiceDrawerOpen]);
 
   const isListening = voiceStatus === "listening";
-  const isProcessing = voiceStatus === "processing";
+  const isProcessing = voiceStatus === "processing" || voiceStatus === "executing";
+  const isSpeaking = voiceStatus === "speaking";
+  const isError = voiceStatus === "error";
+
+  const statusLabel =
+    voiceStatus === "listening"
+      ? "Listening…"
+      : voiceStatus === "processing"
+        ? "Thinking…"
+        : voiceStatus === "executing"
+          ? "Running…"
+          : voiceStatus === "speaking"
+            ? "Speaking…"
+            : voiceStatus === "completed"
+              ? "Done"
+              : voiceStatus === "error"
+                ? "Needs input"
+                : "NYEE AI";
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-2">
+    <div className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-40 flex flex-col items-end gap-2">
       {/* Subtle keyboard hint pill */}
       <AnimatePresence>
         {!voiceDrawerOpen && (
@@ -48,8 +65,8 @@ export function VoiceOrb({ onActivate }: VoiceOrbProps) {
             exit={{ opacity: 0, y: 4 }}
             className="hidden sm:flex items-center gap-1.5 rounded-full border border-white/50 dark:border-white/15 bg-white/70 dark:bg-slate-900/75 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 backdrop-blur-xl shadow-sm"
           >
-            <Sparkles className="h-3 w-3 text-[#007AFF]" />
-            <span>NYEE AI</span>
+            <Sparkles className={`h-3 w-3 ${isError ? "text-[#FF3B30]" : isSpeaking ? "text-[#34C759]" : "text-[#007AFF]"}`} />
+            <span>{statusLabel}</span>
             <kbd className="rounded bg-slate-900/10 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[10px]">
               ⌘K
             </kbd>
