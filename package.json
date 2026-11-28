@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@netlify/plugin-nextjs": "^5.16.9",
+    "@tailwindcss/postcss": "^4.3.5",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
     "@types/react": "^19",
